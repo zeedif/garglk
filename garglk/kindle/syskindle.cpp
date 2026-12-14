@@ -18,18 +18,23 @@
 // Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 #include <algorithm>
+#include <array>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <unordered_map>
+#include <vector>
 
 #include <gdk/gdkkeysyms.h>
 #include <unistd.h>
 
 #include "glk.h"
 #include "garglk.h"
+#include "imgload.h"
 
 #include "kindle.h"
 
@@ -613,6 +618,49 @@ static bool first_showing(const std::string &ifid)
     return true;
 }
 
+// The cover is decoded by Gargoyle's own image loaders: the JPEG and PNG
+// libraries of the firmware abort the program on some covers (longjmp checks
+// that fail inside gdk-pixbuf). The result is scaled to a third of the screen
+// width, keeping the proportions.
+static GdkPixbuf *load_cover(const std::vector<std::uint8_t> &data)
+{
+    constexpr std::array<std::uint8_t, 4> PNG_SIGNATURE{0x89, 'P', 'N', 'G'};
+
+    Canvas<4> image;
+    try {
+        if (std::equal(PNG_SIGNATURE.begin(), PNG_SIGNATURE.end(), data.begin())) {
+            image = gli_load_image_png(data);
+        } else {
+            image = gli_load_image_jpeg(data);
+        }
+    } catch (const std::exception &) {
+        return nullptr;
+    }
+
+    if (image.empty()) {
+        return nullptr;
+    }
+
+    GdkPixbuf *full = gdk_pixbuf_new(GDK_COLORSPACE_RGB, TRUE, 8, image.width(), image.height());
+    if (full == nullptr) {
+        return nullptr;
+    }
+
+    guchar *pixels = gdk_pixbuf_get_pixels(full);
+    int rowstride = gdk_pixbuf_get_rowstride(full);
+    for (int y = 0; y < image.height(); y++) {
+        std::memcpy(pixels + y * rowstride, image.data() + y * image.stride(), image.width() * 4);
+    }
+
+    double scale = gdk_screen_get_width(gdk_screen_get_default()) / 3.0 / std::max(image.width(), image.height());
+    int width = std::max(1, static_cast<int>(image.width() * scale));
+    int height = std::max(1, static_cast<int>(image.height() * scale));
+    GdkPixbuf *cover = gdk_pixbuf_scale_simple(full, width, height, GDK_INTERP_BILINEAR);
+    g_object_unref(full);
+
+    return cover;
+}
+
 // The cover and blurb of a game, like the details page of a book.
 void garglk::show_game_info(const garglk::GameInfo &info, bool show_once)
 {
@@ -622,17 +670,7 @@ void garglk::show_game_info(const garglk::GameInfo &info, bool show_once)
 
     GdkPixbuf *cover = nullptr;
     if (info.cover.has_value()) {
-        GdkPixbufLoader *loader = gdk_pixbuf_loader_new();
-        // A third of the screen width, keeping the proportions.
-        g_signal_connect(loader, "size-prepared", G_CALLBACK(+[](GdkPixbufLoader *loader, int width, int height, gpointer) {
-            double scale = gdk_screen_get_width(gdk_screen_get_default()) / 3.0 / std::max(width, height);
-            gdk_pixbuf_loader_set_size(loader, width * scale, height * scale);
-        }), nullptr);
-        bool written = gdk_pixbuf_loader_write(loader, info.cover->data(), info.cover->size(), nullptr);
-        if (gdk_pixbuf_loader_close(loader, nullptr) && written) {
-            cover = GDK_PIXBUF(g_object_ref(gdk_pixbuf_loader_get_pixbuf(loader)));
-        }
-        g_object_unref(loader);
+        cover = load_cover(*info.cover);
     }
 
     std::string text = info.title + "\n" + info.author;
